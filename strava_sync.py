@@ -1,18 +1,18 @@
+import json
 import os
+import sqlite3
 import time
 from datetime import datetime, timezone
 
 import requests
 from dotenv import load_dotenv
-from pymongo import MongoClient, UpdateOne
 
 load_dotenv()
 
 STRAVA_CLIENT_ID = os.environ["STRAVA_CLIENT_ID"]
 STRAVA_CLIENT_SECRET = os.environ["STRAVA_CLIENT_SECRET"]
 STRAVA_REFRESH_TOKEN = os.environ["STRAVA_REFRESH_TOKEN"]
-MONGO_URI = os.environ.get("MONGO_URI", "mongodb://localhost:27017")
-MONGO_DB = os.environ.get("MONGO_DB", "strava")
+DB_PATH = os.environ.get("DB_PATH", "strava.db")
 
 STRAVA_TOKEN_URL = "https://www.strava.com/api/v3/oauth/token"
 STRAVA_ACTIVITIES_URL = "https://www.strava.com/api/v3/athlete/activities"
@@ -52,34 +52,80 @@ def fetch_activities(access_token: str, after: int | None = None):
         time.sleep(0.2)
 
 
-def latest_start_epoch(collection) -> int | None:
-    doc = collection.find_one(sort=[("start_date", -1)], projection=["start_date"])
-    if not doc or "start_date" not in doc:
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS activities (
+            id INTEGER PRIMARY KEY,
+            name TEXT,
+            type TEXT,
+            start_date TEXT,
+            distance REAL,
+            moving_time INTEGER,
+            elapsed_time INTEGER,
+            total_elevation_gain REAL,
+            average_speed REAL,
+            raw TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_start_date ON activities(start_date)")
+    conn.commit()
+
+
+def latest_start_epoch(conn: sqlite3.Connection) -> int | None:
+    row = conn.execute("SELECT MAX(start_date) FROM activities").fetchone()
+    if not row or not row[0]:
         return None
-    dt = datetime.fromisoformat(doc["start_date"].replace("Z", "+00:00"))
+    dt = datetime.fromisoformat(row[0].replace("Z", "+00:00"))
     return int(dt.astimezone(timezone.utc).timestamp())
 
 
-def sync():
-    client = MongoClient(MONGO_URI)
-    activities = client[MONGO_DB]["activities"]
-    activities.create_index("id", unique=True)
+def upsert(conn: sqlite3.Connection, activity: dict) -> None:
+    conn.execute(
+        """
+        INSERT INTO activities (id, name, type, start_date, distance, moving_time,
+                                elapsed_time, total_elevation_gain, average_speed, raw)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name=excluded.name, type=excluded.type, start_date=excluded.start_date,
+            distance=excluded.distance, moving_time=excluded.moving_time,
+            elapsed_time=excluded.elapsed_time,
+            total_elevation_gain=excluded.total_elevation_gain,
+            average_speed=excluded.average_speed, raw=excluded.raw
+        """,
+        (
+            activity["id"],
+            activity.get("name"),
+            activity.get("type"),
+            activity.get("start_date"),
+            activity.get("distance"),
+            activity.get("moving_time"),
+            activity.get("elapsed_time"),
+            activity.get("total_elevation_gain"),
+            activity.get("average_speed"),
+            json.dumps(activity),
+        ),
+    )
 
-    after = latest_start_epoch(activities)
+
+def sync():
+    conn = sqlite3.connect(DB_PATH)
+    init_db(conn)
+
+    after = latest_start_epoch(conn)
     token = get_access_token()
 
-    ops, total = [], 0
+    total = 0
     for activity in fetch_activities(token, after=after):
-        ops.append(UpdateOne({"id": activity["id"]}, {"$set": activity}, upsert=True))
-        if len(ops) >= 100:
-            activities.bulk_write(ops, ordered=False)
-            total += len(ops)
-            ops = []
-    if ops:
-        activities.bulk_write(ops, ordered=False)
-        total += len(ops)
+        upsert(conn, activity)
+        total += 1
+        if total % 100 == 0:
+            conn.commit()
+    conn.commit()
+    conn.close()
 
-    print(f"Upserted {total} activities into {MONGO_DB}.activities")
+    print(f"Upserted {total} activities into {DB_PATH}")
 
 
 if __name__ == "__main__":
